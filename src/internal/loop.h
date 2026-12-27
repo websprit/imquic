@@ -39,6 +39,8 @@ typedef struct imquic_source {
 /** @name Adding sources to the loop
  */
 ///@{
+/*! \brief Start or detach an endpoint on its owning context. */
+void imquic_loop_update_endpoint(void *e, gboolean start);
 /*! \brief Monitor an endpoint socket as part of the loop
  * @param e Opaque pointer to a imquic_network_endpoint instance
  * @returns A pointer to the imquic_source, if successful, or NULL otherwise */

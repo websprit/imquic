@@ -63,7 +63,10 @@ gboolean imquic_is_inited(void) {
 }
 
 void imquic_deinit(void) {
-	g_atomic_int_set(&initialized, IMQUIC_UNINITIALIZED);
+	if(!g_atomic_int_compare_and_exchange(&initialized, IMQUIC_INITIALIZED, IMQUIC_UNINITIALIZED))
+		return;
+	/* The application thread must join the loop before dismantling protocol state. */
+	imquic_loop_deinit();
 	imquic_quic_deinit();
 	imquic_network_deinit();
 	imquic_moq_deinit();
@@ -420,9 +423,7 @@ void imquic_start_endpoint(imquic_endpoint *endpoint) {
 		} else {
 			IMQUIC_LOG(IMQUIC_LOG_INFO, "[%s] Connecting to remote endpoint\n", endpoint->name);
 		}
-		imquic_loop_poll_endpoint(endpoint);
-		/* Start the QUIC stack */
-		imquic_network_endpoint_start(endpoint);
+		imquic_loop_update_endpoint(endpoint, TRUE);
 	}
 }
 

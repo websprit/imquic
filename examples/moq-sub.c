@@ -774,6 +774,15 @@ static void imquic_demo_connection_gone(imquic_connection *conn, uint64_t error_
 	g_atomic_int_inc(&stop);
 }
 
+#include "moq-demo-lifecycle.h"
+
+static void demo_prepare_close(demo_endpoint_call *call) {
+	if(moq_conn == NULL)
+		return;
+	call->closing = moq_conn;
+	imquic_connection_ref(call->closing);
+}
+
 int main(int argc, char *argv[]) {
 	/* Handle SIGINT (CTRL-C), SIGTERM (from service managers) */
 	signal(SIGINT, imquic_demo_handle_signal);
@@ -1089,7 +1098,8 @@ int main(int argc, char *argv[]) {
 	imquic_set_incoming_request_goaway_cb(client, imquic_demo_incoming_request_goaway);
 	imquic_set_connection_failed_cb(client, imquic_demo_connection_failed);
 	imquic_set_moq_connection_gone_cb(client, imquic_demo_connection_gone);
-	imquic_start_endpoint(client);
+	demo_endpoint_call lifecycle = { .endpoint = client };
+	demo_invoke(&lifecycle, demo_start);
 
 	while(!stop) {
 		if(update_time > 0 && g_get_monotonic_time() >= update_time) {
@@ -1175,7 +1185,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	/* Shutdown the client */
-	imquic_shutdown_endpoint(client);
+	demo_finish(&lifecycle, demo_prepare_close);
 
 done:
 	imquic_deinit();

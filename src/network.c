@@ -187,7 +187,7 @@ void imquic_network_endpoint_remove_connection(imquic_network_endpoint *ne, imqu
 void imquic_network_endpoint_shutdown(imquic_network_endpoint *ne) {
 	if(ne == NULL || ne->source == NULL)
 		return;
-	g_source_destroy((GSource *)ne->source);
+	imquic_loop_update_endpoint(ne, FALSE);
 	g_source_unref((GSource *)ne->source);
 }
 

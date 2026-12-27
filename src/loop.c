@@ -147,13 +147,43 @@ void imquic_loop_wakeup(void) {
 }
 
 void imquic_loop_deinit(void) {
+	GThread *t = g_atomic_pointer_exchange(&thread, NULL);
+	if(t == NULL)
+		return;
 	if(loop != NULL)
 		g_main_loop_quit(loop);
-	if(thread != NULL)
-		g_thread_join(thread);
+	g_thread_join(t);
 }
 
 /* Helpers to add events to the loop */
+typedef struct imquic_endpoint_update {
+	imquic_network_endpoint *endpoint;
+	gboolean start;
+	GAsyncQueue *done;
+} imquic_endpoint_update;
+
+static gboolean imquic_loop_update_cb(gpointer data) {
+	imquic_endpoint_update *req = data;
+	if(req->start) {
+		imquic_loop_poll_endpoint(req->endpoint);
+		imquic_network_endpoint_start(req->endpoint);
+	} else {
+		/* Finish any receive callback before the caller releases its client. */
+		g_source_destroy((GSource *)req->endpoint->source);
+	}
+	g_async_queue_push(req->done, req->endpoint);
+	return G_SOURCE_REMOVE;
+}
+
+void imquic_loop_update_endpoint(void *e, gboolean start) {
+	/* An immediate wakeup must not run before next_step stores its timer.
+	 * invoke() runs inline when a callback starts the second endpoint. */
+	imquic_endpoint_update req = { e, start, g_async_queue_new() };
+	g_main_context_invoke(ctx, imquic_loop_update_cb, &req);
+	g_async_queue_pop(req.done);
+	g_async_queue_unref(req.done);
+}
+
 imquic_source *imquic_loop_poll_endpoint(void *e) {
 	imquic_network_source *ns = (imquic_network_source *)g_source_new(&imquic_network_source_funcs, sizeof(imquic_network_source));
 	imquic_network_endpoint *ne = (imquic_network_endpoint *)e;

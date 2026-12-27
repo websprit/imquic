@@ -198,6 +198,12 @@ static void imquic_moq_handle_pending_streams(imquic_connection *conn) {
 	}
 }
 
+/* Do not begin a new application handshake or confirm a namespace after
+ * shutdown has started. The connection-gone notification still runs. */
+static gboolean imquic_moq_endpoint_active(imquic_connection *conn) {
+	return conn->socket && !g_atomic_int_get(&conn->socket->shutting);
+}
+
 /* Callbacks */
 void imquic_moq_new_connection(imquic_connection *conn, void *user_data) {
 	/* Got new connection */
@@ -245,7 +251,7 @@ void imquic_moq_new_connection(imquic_connection *conn, void *user_data) {
 	if(conn->qlog != NULL && conn->qlog->moq)
 		imquic_moq_qlog_stream_type_set(moq->conn->qlog, TRUE, moq->control_stream_id, "control");
 	/* Notify the application: we may get some info back to use next */
-	if(conn->socket && conn->socket->callbacks.moq.new_connection)
+	if(imquic_moq_endpoint_active(conn) && conn->socket->callbacks.moq.new_connection)
 		conn->socket->callbacks.moq.new_connection(conn, user_data);
 	/* Generate a SETUP no matter the role */
 	imquic_moq_setup_options parameters = { 0 };
@@ -2583,7 +2589,7 @@ size_t imquic_moq_parse_setup(imquic_moq_context *moq, uint8_t *bytes, size_t bl
 	if(moq->recvd_setup && moq->sent_setup) {
 		g_atomic_int_set(&moq->connected, 1);
 		g_atomic_int_set(&moq->check_pending, 1);
-		if(moq->conn->socket && moq->conn->socket->callbacks.moq.moq_ready)
+		if(imquic_moq_endpoint_active(moq->conn) && moq->conn->socket->callbacks.moq.moq_ready)
 			moq->conn->socket->callbacks.moq.moq_ready(moq->conn);
 	}
 	if(error)
@@ -2677,7 +2683,7 @@ size_t imquic_moq_parse_request_ok(imquic_moq_context *moq, imquic_moq_stream *m
 				moq->conn->socket->callbacks.moq.publish_accepted(moq->conn, request_id, &parameters);
 			break;
 		case IMQUIC_MOQ_PUBLISH_NAMESPACE:
-			if(moq->conn->socket && moq->conn->socket->callbacks.moq.publish_namespace_accepted)
+			if(imquic_moq_endpoint_active(moq->conn) && moq->conn->socket->callbacks.moq.publish_namespace_accepted)
 				moq->conn->socket->callbacks.moq.publish_namespace_accepted(moq->conn, request_id, &parameters);
 			break;
 		case IMQUIC_MOQ_SUBSCRIBE_NAMESPACE:

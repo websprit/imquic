@@ -519,6 +519,20 @@ static void imquic_demo_send_data(char *text, gboolean first, gboolean last) {
 	}
 }
 
+#include "moq-demo-lifecycle.h"
+
+static void demo_prepare_close(demo_endpoint_call *call) {
+	if(moq_conn == NULL)
+		return;
+	call->closing = moq_conn;
+	imquic_connection_ref(call->closing);
+	/* We're done, check if we need to send a PUBLISH_DONE and/or an PUBLISH_NAMESPACE_DONE */
+	if(g_atomic_int_get(&started) && !g_atomic_int_get(&done_sent))
+		imquic_moq_publish_done(moq_conn, moq_request_id, IMQUIC_MOQ_PUBDONE_SUBSCRIPTION_ENDED, "Publisher left");
+	if(!options.publish)
+		imquic_moq_publish_namespace_done(moq_conn, moq_tns_request_id);
+}
+
 int main(int argc, char *argv[]) {
 	/* Handle SIGINT (CTRL-C), SIGTERM (from service managers) */
 	signal(SIGINT, imquic_demo_handle_signal);
@@ -749,7 +763,8 @@ int main(int argc, char *argv[]) {
 	imquic_set_incoming_goaway_cb(client, imquic_demo_incoming_go_away);
 	imquic_set_connection_failed_cb(client, imquic_demo_connection_failed);
 	imquic_set_moq_connection_gone_cb(client, imquic_demo_connection_gone);
-	imquic_start_endpoint(client);
+	demo_endpoint_call lifecycle = { .endpoint = client };
+	demo_invoke(&lifecycle, demo_start);
 
 	/* FIXME We publish like moq-rs's moq-clock */
 	char buffer[50];
@@ -806,13 +821,8 @@ int main(int argc, char *argv[]) {
 		if(g_atomic_int_get(&started))
 			object_id++;
 	}
-	/* We're done, check if we need to send a PUBLISH_DONE and/or an PUBLISH_NAMESPACE_DONE */
-	if(g_atomic_int_get(&started) && !g_atomic_int_get(&done_sent))
-		imquic_moq_publish_done(moq_conn, moq_request_id, IMQUIC_MOQ_PUBDONE_SUBSCRIPTION_ENDED, "Publisher left");
-	if(!options.publish)
-		imquic_moq_publish_namespace_done(moq_conn, moq_tns_request_id);
 	/* Shutdown the client */
-	imquic_shutdown_endpoint(client);
+	demo_finish(&lifecycle, demo_prepare_close);
 
 done:
 	imquic_deinit();

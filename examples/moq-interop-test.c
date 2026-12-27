@@ -98,6 +98,8 @@ static void imquic_moq_interop_client_destroy(imquic_moq_interop_client *mc) {
 			g_hash_table_remove(connections, mc->conn);
 		imquic_mutex_unlock(&mutex);
 		imquic_shutdown_endpoint(mc->client);
+		if(mc->conn != NULL)
+			imquic_connection_unref(mc->conn);
 		g_free(mc);
 	}
 }
@@ -109,7 +111,7 @@ typedef struct imquic_moq_interop_test_context {
 	gboolean subscriber_first;
 	imquic_moq_interop_client *publisher, *subscriber;
 	int64_t timeout;
-	volatile int done, success;
+	volatile int done, success, retired, released;
 	char *pub_connection_id, *sub_connection_id,
 		*expected, *received, *message;
 	GList *subtests;
@@ -338,7 +340,44 @@ done:
 	exit(ret);
 }
 
+/* Finish all callbacks that can still append to the TAP log before
+ * the main thread inspects it. Both client records stay alive until
+ * their endpoints are shut down on the same loop. */
+static gboolean retire_on_loop(void *arg) {
+	imquic_moq_interop_test_context *test = arg;
+	if(test->publisher)
+		test->publisher->test = NULL;
+	if(test->subscriber)
+		test->subscriber->test = NULL;
+	g_atomic_int_set(&test->retired, 1);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean release_on_loop(void *arg) {
+	imquic_moq_interop_test_context *test = arg;
+	imquic_moq_interop_test_context_cleanup(test);
+	g_atomic_int_set(&test->released, 1);
+	return G_SOURCE_REMOVE;
+}
+
+static void sync_on_loop(GSourceFunc operation, imquic_moq_interop_test_context *test,
+		volatile int *completed) {
+	if(imquic_schedule_timer(0, operation, test) == NULL)
+		g_error("Failed to schedule endpoint cleanup");
+	gint64 until = g_get_monotonic_time() + 2*G_USEC_PER_SEC;
+	while(!g_atomic_int_get(completed)) {
+		if(g_get_monotonic_time() > until)
+			g_error("Timed out waiting for endpoint cleanup");
+		g_usleep(100);
+	}
+}
+
 /* Runners */
+static gboolean start_on_loop(void *client) {
+	imquic_start_endpoint(client);
+	return G_SOURCE_REMOVE;
+}
+
 static int imquic_moq_interop_perform_test(imquic_moq_interop_test_context *test, int test_num) {
 	current_test = test;
 	if(host == NULL) {
@@ -366,10 +405,12 @@ static int imquic_moq_interop_perform_test(imquic_moq_interop_test_context *test
 	}
 
 	/* Start the first connection we need */
-	if(test->subscriber_first || test->publisher == NULL) {
-		imquic_start_endpoint(test->subscriber->client);
-	} else {
-		imquic_start_endpoint(test->publisher->client);
+	imquic_moq_interop_client *first = test->subscriber_first || test->publisher == NULL ?
+		test->subscriber : test->publisher;
+	if(imquic_schedule_timer(0, start_on_loop, first->client) == NULL) {
+		imquic_moq_interop_test_context_cleanup(test);
+		g_print("Bail out! Failed to schedule first connection\n");
+		return -1;
 	}
 
 	/* Check the output */
@@ -391,6 +432,7 @@ static int imquic_moq_interop_perform_test(imquic_moq_interop_test_context *test
 	now = g_get_monotonic_time();
 	if(ret >= 0)
 		ret = g_atomic_int_get(&test->success) ? 0 : 1;
+	sync_on_loop(retire_on_loop, test, &test->retired);
 	/* Print the results */
 	if(test->subtests != NULL) {
 		/* We have subtests too */
@@ -437,8 +479,12 @@ static int imquic_moq_interop_perform_test(imquic_moq_interop_test_context *test
 	if(ret < 0)
 		g_print("Bail out! Timeout trying to connect\n");
 
-	/* Cleanup */
-	imquic_moq_interop_test_context_cleanup(test);
+	/* Connection close waits for network events, so request it off-loop. */
+	if(test->publisher && test->publisher->conn)
+		imquic_close_connection(test->publisher->conn, 0, NULL);
+	if(test->subscriber && test->subscriber->conn)
+		imquic_close_connection(test->subscriber->conn, 0, NULL);
+	sync_on_loop(release_on_loop, test, &test->released);
 	return ret;
 }
 
@@ -480,7 +526,7 @@ static imquic_moq_interop_client *imquic_moq_interop_client_create(imquic_moq_in
 /* Callbacks */
 static void imquic_moq_interop_new_connection(imquic_connection *conn, void *user_data) {
 	imquic_moq_interop_client *client = (imquic_moq_interop_client *)user_data;
-	if(client != NULL) {
+	if(client != NULL && client->test != NULL) {
 		client->conn = conn;
 		imquic_connection_ref(conn);
 		imquic_mutex_lock(&mutex);
@@ -494,6 +540,8 @@ static void imquic_moq_interop_ready(imquic_connection *conn) {
 	imquic_mutex_lock(&mutex);
 	imquic_moq_interop_client *client = (imquic_moq_interop_client *)g_hash_table_lookup(connections, conn);
 	imquic_mutex_unlock(&mutex);
+	if(client == NULL || client->test == NULL)
+		return;
 	imquic_moq_interop_test_context *test = (imquic_moq_interop_test_context *)client->test;
 	if(client->publisher && test->pub_connection_id == NULL)
 		test->pub_connection_id = g_strdup(imquic_get_client_initial_connection_id(conn));
@@ -599,6 +647,8 @@ static void imquic_moq_interop_publish_namespace_accepted(imquic_connection *con
 	imquic_mutex_lock(&mutex);
 	imquic_moq_interop_client *client = (imquic_moq_interop_client *)g_hash_table_lookup(connections, conn);
 	imquic_mutex_unlock(&mutex);
+	if(client == NULL || client->test == NULL)
+		return;
 	imquic_moq_interop_test_context *test = (imquic_moq_interop_test_context *)client->test;
 	if(verbose)
 		test->subtests = g_list_append(test->subtests, g_strdup("publisher received ok to announced namespace"));
@@ -632,6 +682,8 @@ static void imquic_moq_interop_publish_namespace_error(imquic_connection *conn, 
 	imquic_mutex_lock(&mutex);
 	imquic_moq_interop_client *client = (imquic_moq_interop_client *)g_hash_table_lookup(connections, conn);
 	imquic_mutex_unlock(&mutex);
+	if(client == NULL || client->test == NULL)
+		return;
 	imquic_moq_interop_test_context *test = (imquic_moq_interop_test_context *)client->test;
 	if(test->name == IMQUIC_INTEROP_ANNOUNCE_ONLY || test->name == IMQUIC_INTEROP_PUBLISH_NAMESPACE_DONE) {
 		/* We're done */
@@ -652,6 +704,8 @@ static void imquic_moq_interop_incoming_subscribe(imquic_connection *conn, uint6
 	imquic_mutex_lock(&mutex);
 	imquic_moq_interop_client *client = (imquic_moq_interop_client *)g_hash_table_lookup(connections, conn);
 	imquic_mutex_unlock(&mutex);
+	if(client == NULL || client->test == NULL)
+		return;
 	imquic_moq_interop_test_context *test = (imquic_moq_interop_test_context *)client->test;
 	if(verbose)
 		test->subtests = g_list_append(test->subtests, g_strdup("publisher received subscribe"));
@@ -669,6 +723,8 @@ static void imquic_moq_interop_subscribe_accepted(imquic_connection *conn, uint6
 	imquic_mutex_lock(&mutex);
 	imquic_moq_interop_client *client = (imquic_moq_interop_client *)g_hash_table_lookup(connections, conn);
 	imquic_mutex_unlock(&mutex);
+	if(client == NULL || client->test == NULL)
+		return;
 	imquic_moq_interop_test_context *test = (imquic_moq_interop_test_context *)client->test;
 	if(test->name == IMQUIC_INTEROP_SUBSCRIBE_ERROR || test->name == IMQUIC_INTEROP_RENDEZVOUS_TIMEOUT) {
 		/* We're done */
@@ -694,6 +750,8 @@ static void imquic_moq_interop_subscribe_error(imquic_connection *conn, uint64_t
 	imquic_mutex_lock(&mutex);
 	imquic_moq_interop_client *client = (imquic_moq_interop_client *)g_hash_table_lookup(connections, conn);
 	imquic_mutex_unlock(&mutex);
+	if(client == NULL || client->test == NULL)
+		return;
 	imquic_moq_interop_test_context *test = (imquic_moq_interop_test_context *)client->test;
 	if(test->name == IMQUIC_INTEROP_SUBSCRIBE_ERROR ||
 			test->name == IMQUIC_INTEROP_ANNOUNCE_SUBSCRIBE ||
@@ -726,7 +784,7 @@ static void imquic_moq_interop_subscribe_error(imquic_connection *conn, uint64_t
 static void imquic_moq_interop_connection_gone(imquic_connection *conn, uint64_t error_code, const char *reason) {
 	imquic_mutex_lock(&mutex);
 	imquic_moq_interop_client *client = (imquic_moq_interop_client *)g_hash_table_lookup(connections, conn);
-	if(client != NULL) {
+	if(client != NULL && client->test != NULL) {
 		imquic_moq_interop_test_context *test = (imquic_moq_interop_test_context *)client->test;
 		g_atomic_int_set(&test->done, 1);
 	}

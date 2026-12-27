@@ -59,6 +59,7 @@ imquic_moq_relay_LDADD = \
 
 imquic_moq_pub_SOURCES = \
 	moq-pub.c \
+	moq-demo-lifecycle.h \
 	moq-pub-options.c \
 	moq-pub-options.h \
 	moq-utils.c \
@@ -76,6 +77,7 @@ imquic_moq_pub_LDADD = \
 
 imquic_moq_sub_SOURCES = \
 	moq-sub.c \
+	moq-demo-lifecycle.h \
 	moq-sub-options.c \
 	moq-sub-options.h \
 	moq-utils.c \
